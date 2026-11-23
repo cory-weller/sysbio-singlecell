@@ -1,0 +1,3 @@
+[submodule "sc_workflows"]
+	path = sc_workflows
+	url = https://github.com/cory-weller/sc_workflows.git
