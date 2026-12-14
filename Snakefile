@@ -13,8 +13,8 @@ with open(config.sample_list, 'r') as infile:
 
 libraries.remove('VR297')   # Not enough cells
 
-# library_csv_files = expand(config.cellranger.dir +'/{library}/libraries.csv', library=libraries)
-# cellranger_files = expand(config.cellranger.dir +'/{library}/possorted_genome_bam.bam', library=libraries)
+library_csv_files = expand(config.cellranger.dir +'/{library}/libraries.csv', library=libraries)
+cellranger_files = expand(config.cellranger.dir +'/{library}/possorted_genome_bam.bam', library=libraries)
 # cellbender_files = expand(config.cellbender.dir +'/{library}/output_filtered.h5', library=libraries)
 # qc_bc_files = expand(config.cellbender.dir +'/{library}/qc-barcodes.txt', library=libraries)
 # qc_bam_files = expand(config.cellranger.dir +'_QC/{library}/possorted_genome_bam.bam', library=libraries)
@@ -29,15 +29,24 @@ annotations = config.data_dir + '/AMP-cell-annotations.tsv'
 annotated_h5s = expand(config.data_dir + '/MERGE-READY/{library}/{celltype}.h5ad', library=libraries, celltype=config.celltypes)
 merged_h5 = config.data_dir + '/merged.h5ad'
 
+relink_checkfile = config.preprocess.reads_organized + '/.relink.done'
 
-to_run = merged_h5
+to_run = cellranger_files
 print("TARGETS:", to_run)
 rule all:
-    input: config.sample_list, to_run, '.download_data.done'
+    input: to_run
 
 localrules: get_synapse_metadata, relink_fastqs, download_synapse_data, rename_files, build_library_csv, download_10x_subset_binary, fix_donor_list, merge_cell_annotations
 
 print("TARGETS:", rules.all.input)
+
+##############################
+# MODULE IMPORTS
+##############################
+module sc_workflows:
+    snakefile: 'sc_workflows/Snakefile'
+    config: config
+
 
 # 1. download manifest of synapse objects
 use rule get_synapse_metadata from sc_workflows
@@ -51,7 +60,7 @@ rule relink_fastqs:
     Relinks fastqs into new directory structure for ease of library.csv definition
     '''
     input: config.synapse.metadata_file
-    output: config.preprocess.reads_organized + '/.relink.done'
+    output: donefile=config.preprocess.reads_organized + '/.relink.done'
     params:
         reads_raw=config.preprocess.reads_raw,
         reads_organized=config.preprocess.reads_organized
@@ -62,13 +71,16 @@ rule build_library_csv:
     output: config.cellranger.dir + '/{library}/libraries.csv'
     shell:
         '''
+        dir_relative='DATA/READS_LINKED/{wildcards.library}'
+        dir_abs=$(readlink -m $dir_relative)
+        mkdir -p $dir_abs
         echo "fastqs,sample,library_type," > {output}
-        dir_name=$(readlink -e {input})
-        echo "$dir_name,sample,Gene Expression," >> {output}
+        echo "$dir_abs,sample,Gene Expression," >> {output}
         '''
 
 # 5. run cellranger
-use rule run_cellranger from sc_workflows
+use rule run_cellranger from sc_workflows with:
+    params: chemistry = 'ARC-v1'
 
 # 6. run cellbender
 use rule cellbender_apptainer from sc_workflows
@@ -177,12 +189,7 @@ rule combine_anndata:
     threads: 1
     script: 'scripts/combine-anndata.py'
 
-##############################
-# MODULE IMPORTS
-##############################
-module sc_workflows:
-    snakefile: 'sc_workflows/Snakefile'
-    config: config
+
 
 
 

@@ -12,3 +12,4 @@ for file in $READS_DIR/*.fastq.gz; do
     ln -s $file "${newdir}/sample_S1${newbn}"
 done
 
+touch ${snakemake_output[donefile]}
