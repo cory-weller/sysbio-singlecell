@@ -1,0 +1,164 @@
+#!/usr/bin/env python3
+import sys
+from pathlib import Path
+sys.tracebacklimit = 0
+
+configfile: 'config.yaml'
+
+from sc_workflows.scripts.helpers import DotDict
+config = DotDict(config)
+
+with open(config.sample_list, 'r') as infile:
+    libraries = [x.strip() for x in infile.readlines()]
+
+libraries.remove('VR297')   # Not enough cells
+
+# library_csv_files = expand(config.cellranger.dir +'/{library}/libraries.csv', library=libraries)
+# cellranger_files = expand(config.cellranger.dir +'/{library}/possorted_genome_bam.bam', library=libraries)
+# cellbender_files = expand(config.cellbender.dir +'/{library}/output_filtered.h5', library=libraries)
+# qc_bc_files = expand(config.cellbender.dir +'/{library}/qc-barcodes.txt', library=libraries)
+# qc_bam_files = expand(config.cellranger.dir +'_QC/{library}/possorted_genome_bam.bam', library=libraries)
+# pileup_files = expand(config.data_dir +'/FREEMUXLET/{library}/ALL_AF_qc_bam.vcf.gz', library=libraries)
+# cellsnp_files = expand(config.cellranger.dir +'_QC/{library}/cellSNP/cellSNP.cells.sorted.vcf.gz', library=libraries)
+# vireo_files = expand(config.vireo.dir +'/{library}/chunk_{CHUNK}/donor_ids.tsv', library=libraries, CHUNK=range(10))
+# vireo_single_files = expand(config.vireo.dir +'/{library}/vireo/donor_ids.tsv', library=libraries)
+# demux_h5 = expand(config.cellbender.dir + '/{library}/demux.h5', library=libraries)
+annotated_h5s=expand(config.data_dir + '/DECONVOLVED/{library}.h5ad', library=libraries)
+merge_ready_h5=expand(config.data_dir + '/MERGE-READY/{library}.h5ad', library=libraries)
+annotations = config.data_dir + '/AMP-cell-annotations.tsv'
+annotated_h5s = expand(config.data_dir + '/MERGE-READY/{library}/{celltype}.h5ad', library=libraries, celltype=config.celltypes)
+merged_h5 = config.data_dir + '/merged.h5ad'
+
+
+to_run = merged_h5
+print("TARGETS:", to_run)
+rule all:
+    input: config.sample_list, to_run, '.download_data.done'
+
+localrules: get_synapse_metadata, relink_fastqs, download_synapse_data, rename_files, build_library_csv, download_10x_subset_binary, fix_donor_list, merge_cell_annotations
+
+print("TARGETS:", rules.all.input)
+
+rule relink_fastqs:
+    '''
+    Relinks fastqs into new directory structure for ease of library.csv definition
+    '''
+    input: config.synapse.metadata_file
+    output: config.preprocess.reads_organized + '/.relink.done'
+    params:
+        reads_raw=config.preprocess.reads_raw,
+        reads_organized=config.preprocess.reads_organized
+    script: 'scripts/relink-fastqs.sh'
+
+rule build_library_csv:
+    output: config.cellranger.dir + '/{library}/libraries.csv'
+    shell:
+        '''
+        echo "fastqs,sample,library_type," > {output}
+        dir_name=$(readlink -e {input})
+        echo "$dir_name,sample,Gene Expression," >> {output}
+        '''
+
+
+rule build_subset_hdf5:
+    '''
+    Given a SUBlibrary plus its individalID and region,
+    import cellbender h5 and its sublibrary lists, i.e. DATA/FREEMUXLET/{libraryID}/{0,1,2}.singlets
+    then annotate the 'sublibrary' column as {library.sublibrary}
+    unknown cells retained as 'unassigned'
+    '''
+    input: 
+            cbh5=config.cellbender.dir + '/{library}/output_filtered.h5',
+            bc0=config.data_dir + '/FREEMUXLET/{library}/0.singlets',
+            bc1=config.data_dir + '/FREEMUXLET/{library}/1.singlets',
+            bc2=config.data_dir + '/FREEMUXLET/{library}/2.singlets',
+    output: annotated=temp(config.data_dir + '/DECONVOLVED/{library}.h5ad')
+    resources:
+        mem_mb = config.qc.mem_mb,
+        slurm_partition='quick'
+    conda: 'sc_workflows/envs/python-env.yaml'
+    script: 'scripts/annotate-deconvolved-bcs.py'
+
+rule prep_h5_merging:
+    '''
+    modify cell barcode to {library-barcode}
+    make features unique
+    filter based on qc thresholds
+    '''
+    input: h5_in=config.data_dir + '/DECONVOLVED/{library}.h5ad'
+    output: h5_out=temp(config.data_dir + '/MERGE-READY/{library}.h5ad')
+    resources:
+        mem_mb = config.qc.mem_mb,
+        slurm_partition='quick'
+    conda: 'sc_workflows/envs/python-env.yaml'
+    threads: 1
+    params:
+        genes_min = config.qc.genes_min,
+        mito_max = config.qc.mito_max,
+        ribo_max = config.qc.ribo_max,
+        doublet_max = config.qc.doublet_max
+    script: 'scripts/prep-h5-for-merge.py'
+
+rule get_cell_annotations:
+    '''
+    Loads 'rda' objects in R and exports a single tsv for all celltype annotations
+    '''
+    output: annotations=config.data_dir + '/AMP-cell-annotations.tsv'
+    resources:
+        mem_mb = config.qc.mem_mb,
+        slurm_partition='quick'
+    conda: 'sc_workflows/envs/R-env.yaml'
+    threads: 1
+    script: 'scripts/get-cell-annotations.R'
+
+rule merge_cell_annotations:
+    '''
+    Loads 'rda' objects in R and exports a single tsv for all celltype annotations
+    '''
+    input: annotations=config.data_dir + '/AMP-cell-annotations.tsv',
+           h5_in=config.data_dir + '/MERGE-READY/{library}.h5ad'
+    output: expand(config.data_dir + '/MERGE-READY/{{library}}/{celltype}.h5ad', celltype=config.celltypes)
+    resources:
+        mem_mb = config.qc.mem_mb,
+        slurm_partition='quick'
+    conda: 'sc_workflows/envs/python-env.yaml'
+    threads: 1
+    script: 'scripts/merge-cell-annotations.py'
+
+rule combine_anndata:
+    '''
+    Combines all anndata objects into one large object
+    '''
+    input: h5_list=expand(config.data_dir + '/MERGE-READY/{library}/{celltype}.h5ad', library=libraries, celltype=config.celltypes),
+           donor_mapping=config.data_dir + '/FREEMUXLET/FINGERPRINTS/deconcolved.tsv'
+    output: merged_h5 = config.data_dir + '/merged.h5ad'
+    resources:
+        mem_mb = config.merge.mem_mb,
+        slurm_partition=config.merge.partition,
+        runtime=config.merge.runtime,
+        cpus_per_task=config.merge.cpus_per_task
+    conda: 'sc_workflows/envs/python-env.yaml'
+    threads: 1
+    script: 'scripts/combine-anndata.py'
+
+##############################
+# MODULE IMPORTS
+##############################
+module sc_workflows:
+    snakefile: 'sc_workflows/Snakefile'
+    config: config
+
+use rule get_synapse_metadata from sc_workflows
+use rule download_synapse_data from sc_workflows
+use rule run_cellranger from sc_workflows
+use rule cellbender_apptainer from sc_workflows
+use rule qc_barcodes from sc_workflows
+use rule download_10x_subset_binary from sc_workflows
+use rule extract_qc_barcodes from sc_workflows
+use rule pileup_qc_bam from sc_workflows
+use rule download_variants from sc_workflows
+use rule cellsnplite from sc_workflows
+# use rule vireo_single from sc_workflows
+# # for Vireo, job runtime and max memory had to be incremented for the final ~20 jobs. They initially
+# # completed fine with 6h and 900 GB memory, but a subset of jobs ultimately needed twice those values.
+# use rule assign_cell_donors from sc_workflows

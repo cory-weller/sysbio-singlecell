@@ -1,64 +1,98 @@
-####################################################################################################
-# Project-wide parameters
-####################################################################################################
-data_dir: 'DATA'
-scratch: /lscratch                  # Temporary directory for HPC jobs
-conda_source: myconda               # e.g. when running "source myconda" before activating conda environments
-metadata:
-    sample_libraries: AMP-AD_DiverseCohorts_assay_multiome_metadata.csv
-
-####################################################################################################
-# 01 and 02 - Synapse metadata + data retrieval
-####################################################################################################
+project: 05_amp-pd-transcriptomics-BR-RSNSR
+apptainer_binds: '/data,/vf,/lscratch,/fdb'
+data_dir: DATA
+sample_list: DATA/library-ids.txt
+celltypes:
+    - Astro
+    - Endo
+    - Epend
+    - Gad
+    - Glut
+    - Micro
+    - Olig
+    - Opc
+slurm:
+    scratch_dir: '/lscratch/$SLURM_JOB_ID'
+    gpu_partition: gpu
+    card_patition: niacard
+    norm_partition: norm
+    gpu_extra: '--gpus-per-node=a100:1'
+    nia_extra: '--gpus-per-node=h200:1'
 synapse:
-    clobber: False                  # for metadata retrieval or actual file download
+    metadata_file: DATA/synapse-file-metadata.tsv
+    clobber: False
+    tokenfile: ~/.synapsetoken
     datasets:
-        - syn51753257   # metadata folder
-        - syn53643818   # fastqs folder
-    token: ~/.synapsetoken                      # Location of synapse authentication token
-    metadata_summary: 'synapse-file-metadata.tsv'
-    clobber: False
-    conda_env: sysbio_singlecell
-    modules: None
-    
-
-
-####################################################################################################
-# 03 - Cellranger parameters
-####################################################################################################
+        - syn53643818 # Sequencing Reads
+        - syn51753257 # metadata
+        - syn71722418 # annotated Seurat object
+        - syn71722427 # annotated Seurat object
+        - syn71722437 # annotated Seurat object
+        - syn71722501 # annotated Seurat object
+        - syn71722506 # annotated Seurat object
+        - syn71722509 # annotated Seurat object
+        - syn71722518 # annotated Seurat object
+        - syn71722534 # annotated Seurat object
+        - syn71722579 # annotated Seurat object
+        - syn71722580 # annotated Seurat object
+        - syn71722585 # annotated Seurat object
+        - syn71722588 # annotated Seurat object
+        - syn71722591 # annotated Seurat object
+preprocess:
+    reads_raw: DATA/syn53643818
+    reads_organized: DATA/READS_LINKED
+    genotypes_vcf: None
+qc:
+    genes_min: 250
+    mito_max: 15        #
+    ribo_max: 10        # Percentage as whole number, 10 = 10%
+    doublet_max: 0.15   # Scrublet score
+    mem_mb: 32000
 cellranger:
-    clobber: False
-    rerun_debug:  False            # force any single sample to be reran by itself, ignoring all other samples
-    tool: count
-    assay: Gene Expression
+    dir: DATA/CELLRANGER
+    scratch_gb: 500
     transcriptome: /fdb/cellranger/refdata-gex-GRCh38-2024-A
-    chemistry: ARC-v1
-    create_bam: True
-
-
-
-####################################################################################################
-# 04 - Cellbender parameters
-####################################################################################################
+    gtf: /fdb/cellranger/refdata-gex-GRCh38-2024-A/genes/genes.gtf.gz
+    create_bam: true                            # true or false - all lowercase required
+    module: 'cellranger/10.1.0'
+    cpus_per_task: 16
+    mem_mb: 80000
+    runtime: 16h
 cellbender:
-    clobber: False
-    rerun_debug: False      # VR001-GEX
-
-
-####################################################################################################
-# 04 - Demultiplex parameters
-####################################################################################################
-freemuxlet:
-    clobber: False
-    rerun_debug: False
-    slurm:
-        modules:
-            - 
-        array_limit: 50
-        mem: 32G
-        cpus: 1
-        walltime: '3:00:00'
-        ntasks: 1
-        gres:
-            lscratch: 50    # GB requested in local scratch
-
+    dir: DATA/CELLBENDER
+    apptainer: /data/wellerca/cellbender.sif
+    scratch_gb: 500
+    cpus_per_task: 4
+    mem_mb: 50000
+    runtime: 5h
+qc_extract:
+    cpus_per_task: 12
+    mem_mb: 40000
+    runtime: 12h
+    partition: norm
+cellsnp:
+    scratch_gb: 100
+    cpus_per_task: 10
+    mem_mb: 40000
+    runtime: 18h
+    partition: norm
+vireo:
+    dir: DATA/VIREO
+    scratch_gb: 50
+    cpus_per_task: 1
+    mem_mb: 1900000
+    runtime: 16h
+    partition: largemem
+    min_fraction: 0.05          # exclude samples below this fraction of the entire pool
+    min_cells:  100             # exclude samples with fewer than this many cells
+    max_doublet_LL: -10         # exclude cells with doublet_logLikRatio above this
+scanpy_single:
+    cpus_per_task: 1
+    mem_mb: 36000
+    runtime: 1h
+    partition: quick
+merge:
+    cpus_per_task: 1
+    mem_mb: 800000
+    runtime: 1h
+    partition: largemem

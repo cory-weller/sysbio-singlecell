@@ -1,0 +1,510 @@
+#!/usr/bin/env python
+
+#!/usr/bin/env python3
+# coding: utf-8
+
+import sys
+sys.tracebacklimit = 0
+
+try:
+    from sysbio_sc import *
+except ModuleNotFoundError:
+    sys.path.append('src')
+    from sysbio_sc import *
+
+
+#===================================================================================================
+# 01 Load config
+#===================================================================================================
+
+project_dir = Path(os.getcwd())                                 # Returns PosixPath object
+# config_file = project_dir / 'config.yaml'                 # Default config name within project_dir
+# configfile: 'settings/config.yaml'                              # Loads as DotDict; exits if cannot load
+config = DotDict(config)
+#print(config)
+
+LIBRARIES = import_dotdict('cellranger-libraries.yaml')
+data_dir = project_dir / config.data_dir
+synapse_metadata_summary = data_dir / config.synapse.metadata_summary
+
+# Convert paths to posix strings
+data_dir = data_dir.as_posix()
+synapse_metadata_summary = synapse_metadata_summary.as_posix()
+
+localrules: get_metadata, build_library_mapping, somalier_relate,
+lscratch_tmpdir = "/lscratch/$SLURM_JOB_ID"
+
+libraries = list(LIBRARIES.keys())
+# VR297, not enough cells
+bad_libraries = ['VR297']
+for x in bad_libraries:
+    libraries.remove(x)
+
+all_cellbender_output = expand(f"{data_dir}/CELLBENDER/{{libraryID}}/output.h5", libraryID=libraries)
+all_pileup_output = expand(f"{data_dir}/FREEMUXLET/{{libraryID}}/ALL_AF.vcf.gz", libraryID=libraries)
+all_intersect_output = expand(f"{data_dir}/FREEMUXLET/{{libraryID}}/AF.filtered.bam", libraryID=libraries)
+all_dsc_pileup_output = expand(f"{data_dir}/FREEMUXLET/{{libraryID}}/allsites_pileup.plp.gz", libraryID=libraries)
+all_freemuxlet_output = expand(f"{data_dir}/FREEMUXLET/{{libraryID}}/demux.clust1.samples.gz", libraryID=libraries)
+all_singlet_output=expand(f"{data_dir}/FREEMUXLET/{{libraryID}}/{{N}}-singlets.bam", libraryID=libraries, N=[0,1,2])
+somalier_relate_output = f"{data_dir}/FREEMUXLET/somalier.pairs.tsv"
+
+filter_bc_list = expand(f"{data_dir}/CELLBENDER/{{libraryID}}/qc-barcodes.txt", libraryID=libraries)
+filtered_bam_list = expand(f"{data_dir}/CELLRANGER/{{libraryID}}/qc_bam.bam", libraryID=libraries)
+qc_somalier_relate_output = f"{data_dir}/FREEMUXLET/qc-somalier.pairs.tsv"
+
+
+def get_overlapping_libraries(EXCLUDE_LIBS):
+    with open(f"{data_dir}/overlapping-library-pairs.txt", 'r') as infile:
+        good_pairs = []
+        for line in infile:
+            pair = line.strip().split()
+            if set(pair).isdisjoint(EXCLUDE_LIBS):
+                good_pairs.append(pair)
+        outputs = [f"{data_dir}/FREEMUXLET/FINGERPRINTS/{x[0]}_{x[1]}.fingerprints.txt" for x in good_pairs]
+    return(outputs)
+
+
+
+# ── Rules ──────────────────────────────────────────────────────
+rule all: 
+    input:         f'{data_dir}/FREEMUXLET/FINGERPRINTS/deconcolved.tsv', filtered_bam_list, all_cellbender_output, all_pileup_output, filter_bc_list
+
+#get_overlapping_libraries(EXCLUDE_LIBS=bad_libraries)
+
+rule get_sample_ids:
+    input: f"{data_dir}/syn51753257/AMP-AD_DiverseCohorts_assay_multiome_metadata.csv"
+    output: f"{data_dir}/donor_ids.txt"
+    shell:
+        '''
+        awk -F',' 'NR > 1 {{print $1}}' {input} | cut -d '_' -f 1 | sort -u  > | awk '{{print $1,$1}}' {data_dir}/donor_ids.txt
+        '''
+
+rule get_metadata:
+    """
+    Iterates over synapse IDs defined in config.yaml, recursively,
+    retrieving file metadata and writing to separate metadata.tsv files.
+    Outputs metadata in nested directories, reflecting file structure on synapse.
+    Requires a synapse authentication token, its location defined in config.yaml
+    """
+    output: synapse_metadata_summary
+    conda: 'envs/sysbio_singlecell'
+    shell: 
+        """
+        python3 src/01_get_metadata.py
+        """
+
+
+rule download_data:
+    """
+    Iterates over the combined metadata folder. For every file, in the list,
+    if the file does not exist: it is downloaded using synapse get.
+    If the file exists,
+        If file.md5 has not been generated, it is generated.
+        file.md5 is compared to the metadata table.
+        if the md5 values do not match,
+            the file and file.md5 are deleted.
+            The bad file is logged as an error.
+    Only if no errors occur does .download-check get generated.
+    """
+    input: synapse_metadata_summary
+    output: f"{data_dir}/download_data.done"
+    conda: 'envs/sysbio_singlecell'
+    shell:
+        """
+        python3 src/02_file_download.py
+        touch {output}
+        """
+
+rule build_library_mapping:
+    '''
+    This rule is specific to this project / dataset. It must be modified depending on the format
+    of input metadata in order to get a list of libraries.
+    '''
+    input: ancient(f"{data_dir}/{config.synapse.metadata_summary}")
+    output: 'cellranger-libraries.yaml'
+    conda: 'envs/sysbio_singlecell'
+    run:
+        def get_library_file(fn1, fn2):
+            with open(fn1, 'r') as infile:
+                for line in infile:
+                    line = line.rstrip().split()
+                    if line[1].endswith(fn2):
+                        return(line[1])
+            # After reaching end of file without a match
+            raise FileNotFoundError(f"Could not find file matching {fn2} within column 2 of ${fn1}")
+        # generate library ID file if it does not exist
+        library_metadata_file = get_library_file(fn1=input[0],
+                                                fn2=config.metadata.sample_libraries)
+        libraries = []
+        delim=','
+        header_start = 'specimenID'
+        with open(data_dir / library_metadata_file, 'r') as infile:
+            for line in infile:
+                if line.startswith(header_start):
+                    continue
+                libraries.append(line.split(delim)[1])
+        libraries = sorted(list(set(libraries)))
+        library_yaml = { x : x+'-GEX' for x in libraries}
+        
+        with open(output[0], 'w') as outfile:
+            yaml.dump(library_yaml, outfile, default_flow_style=False, sort_keys=False)
+
+rule run_cellranger:
+    '''
+    This rule is specific to this project / dataset. It must be modified depending on the format
+    of input metadata in order to get a list of libraries.
+    '''
+    input: ancient('cellranger-libraries.yaml')
+    output: 
+        h5=f"{data_dir}/CELLRANGER/{{libraryID}}/raw_feature_bc_matrix.h5",
+        bam=f"{data_dir}/CELLRANGER/{{libraryID}}/possorted_genome_bam.bam",
+    conda: 'envs/sysbio_singlecell'
+    params:
+        PAR_SLURM_ID=os.environ['SLURM_JOB_ID'],
+        OUTDIR=os.getcwd()
+    envmodules: 'cellranger/10.1.0'
+    shell:
+        '''
+        if [ -z ${{SLURM_JOB_ID:-}} ]; then export SLURM_JOB_ID={params.PAR_SLURM_ID}; fi; export TMPDIR=/lscratch/$SLURM_JOB_ID
+        python3 src/cellranger.py --library {wildcards.libraryID} && touch {output.h5}
+        '''
+
+rule run_cellbender:
+    '''
+    This rule is specific to this project / dataset. It must be modified depending on the format
+    of input metadata in order to get a list of libraries.
+    '''
+    input: h5=ancient(f"{data_dir}/CELLRANGER/{{libraryID}}/raw_feature_bc_matrix.h5")
+    output: filtered_h5=f"{data_dir}/CELLBENDER/{{libraryID}}/output.h5"
+    conda: 'envs/sysbio_singlecell'
+    params:
+        PAR_SLURM_ID=os.environ['SLURM_JOB_ID'],
+        OUTDIR= f"{data_dir}/CELLBENDER/{{libraryID}}/"
+    envmodules: 'cellbender/0.3.2'
+    shell:
+        '''
+        #if [ -z ${{SLURM_JOB_ID:-}} ]; then export SLURM_JOB_ID={params.PAR_SLURM_ID}; fi; export TMPDIR=/lscratch/$SLURM_JOB_ID
+        TMPDIR="LOCALTMP/{wildcards.libraryID}/"
+        mkdir -p $TMPDIR && cd $TMPDIR
+        TMP=$TMPDIR
+        
+        cellbender remove-background --cuda --input {input.h5} --output output.h5
+        
+        cp ./* {params.OUTDIR} && rm -rf $TMPDIR
+        
+        '''
+
+rule qc_barcodes:
+    '''
+    generates a list of qc-acceptable barcodes for subsetting prior to freemuxlet
+    '''
+    input: 
+        cbh5=ancient(f"{data_dir}/CELLBENDER/{{libraryID}}/output_filtered.h5")
+    output: good_bcs=f"{data_dir}/CELLBENDER/{{libraryID}}/qc-barcodes.txt"
+    conda: 'envs/sysbio_singlecell'
+    params:
+        genes_min = 250,
+        mito_max = 15,
+        ribo_max = 10,
+        doublet_max = 0.15
+    script: 'src/qc-barcodes.py'
+
+rule extract_qc_barcodes:
+    '''
+    subsets 10x bam to only barcodes in provided text input
+    '''
+    input: 
+        cr_bam=f"{data_dir}/CELLRANGER/{{libraryID}}/possorted_genome_bam.bam",
+        good_bcs=f"{data_dir}/CELLBENDER/{{libraryID}}/qc-barcodes.txt"
+    output:
+        qc_bam=f"{data_dir}/CELLRANGER/{{libraryID}}/qc_bam.bam"
+    params:
+        workdir= f"{data_dir}/CELLRANGER/{{libraryID}}",
+        tenx_subset_binary=f"{data_dir}/subset-bam_linux",
+        somalier_binary=f"{data_dir}/somalier",
+        somalier_sites=f"{data_dir}/sites.hg38.rna.vcf.gz",
+    shell:
+        '''
+        cd {params.workdir}
+        {params.tenx_subset_binary} \
+            --bam {input.cr_bam} \
+            --cores {resources.cpus_per_task} \
+            --cell-barcodes {input.good_bcs} \
+            --out-bam {output.qc_bam}
+        '''
+
+
+
+rule pileup_qc_bam:
+    '''
+    Generates library-specific VCF for subsetting bam
+    ~60 min runtime with 12 cpu
+    '''
+    input: bam=f"{data_dir}/CELLRANGER/{{libraryID}}/qc_bam.bam"
+    output: f"{data_dir}/FREEMUXLET/{{libraryID}}/ALL_AF_qc_bam.vcf.gz"
+    params:
+        PAR_SLURM_ID=os.environ['SLURM_JOB_ID'],
+        REF_FASTA='/fdb/cellranger/refdata-gex-GRCh38-2024-A/fasta/genome.fa'
+    envmodules:
+        'bcftools/1.23'
+    shell:
+        '''
+        if [ -z ${{SLURM_JOB_ID:-}} ]; then export SLURM_JOB_ID={params.PAR_SLURM_ID}; fi; export TMPDIR=/lscratch/$SLURM_JOB_ID
+
+        bash src/pileup.sh {input.bam} {output} {params.REF_FASTA} {resources.cpus_per_task}
+        '''
+
+
+
+rule intersect_qc_bam:
+    '''
+    Generates filtered (for reduced memory usage) bam file needed for popscle dsc-pileup
+    ~60 mins with 1 cpu
+    '''
+    input:
+        cellranger_bam=f"{data_dir}/CELLRANGER/{{libraryID}}/qc_bam.bam",
+        vcf=f"{data_dir}/FREEMUXLET/{{libraryID}}/ALL_AF_qc_bam.vcf.gz"
+    output:
+        intersect_bam=f"{data_dir}/FREEMUXLET/{{libraryID}}/AF_qc_bam.filtered.bam"
+    envmodules:
+        'bedtools/2.31.1'
+    shell:
+        '''
+        bedtools intersect \
+            -a {input.cellranger_bam} \
+            -b {input.vcf} \
+            -u > {output.intersect_bam}
+        '''
+
+
+rule dsc_pileup_qc_bam:
+    '''
+    Generates files required for freemuxlet
+    '''
+    input:
+        bam=f"{data_dir}/FREEMUXLET/{{libraryID}}/AF_qc_bam.filtered.bam",
+        vcf=f"{data_dir}/FREEMUXLET/{{libraryID}}/ALL_AF_qc_bam.vcf.gz"
+    output:
+        f"{data_dir}/FREEMUXLET/{{libraryID}}/allsites_pileup_qc_bam.plp.gz"
+    envmodules:
+        'popscle/0.1_20210927'
+    params:
+        workdir=f"{data_dir}/FREEMUXLET/{{libraryID}}"
+    shell:
+        '''
+        cd {params.workdir}
+        
+        popscle dsc-pileup \
+            --sam {input.bam} \
+            --vcf {input.vcf} \
+            --out allsites_pileup_qc_bam
+        '''
+
+
+rule freemuxlet_qc_bam:
+    '''
+    Generates predicted donor groups in multiplexed 10X sequencing run
+    '''
+    input:
+        bam=f"{data_dir}/FREEMUXLET/{{libraryID}}/allsites_pileup_qc_bam.plp.gz",
+    output:
+        clusters=f"{data_dir}/FREEMUXLET/{{libraryID}}/qc_bam_demux.clust1.samples.gz",
+        cl0=f"{data_dir}/FREEMUXLET/{{libraryID}}/0-qc_bam.singlets",
+        cl1=f"{data_dir}/FREEMUXLET/{{libraryID}}/1-qc_bam.singlets",
+        cl2=f"{data_dir}/FREEMUXLET/{{libraryID}}/2-qc_bam.singlets"
+    envmodules:
+        'popscle/0.1_20210927',
+    params:
+        workdir= f"{data_dir}/FREEMUXLET/{{libraryID}}",
+        nsamples=3,
+        min_umi=500,
+        min_reads=100
+    shell:
+        '''
+        cd {params.workdir}
+        popscle freemuxlet \
+            --plp allsites_pileup_qc_bam \
+            --min-umi {params.min_umi} \
+            --nsample {params.nsamples} \
+            --out qc_bam_demux
+        
+        zcat {output.clusters} | awk '$2 != "." && $4 >= {params.min_reads} && $5 == "SNG" {{f=$13"-qc_bam.singlets"; print $2 > f}}'
+        '''
+
+rule demuxlet_qc_bam:
+    '''
+    Generates predicted donor groups in multiplexed 10X sequencing run based on input genotypes
+    '''
+    input:
+        bam=f"{data_dir}/FREEMUXLET/{{libraryID}}/allsites_pileup_qc_bam.plp.gz",
+    output:
+        clusters=f"{data_dir}/FREEMUXLET/{{libraryID}}/qc_bam_demux.clust1.samples.gz",
+        cl0=f"{data_dir}/FREEMUXLET/{{libraryID}}/0-qc_bam.singlets",
+        cl1=f"{data_dir}/FREEMUXLET/{{libraryID}}/1-qc_bam.singlets",
+        cl2=f"{data_dir}/FREEMUXLET/{{libraryID}}/2-qc_bam.singlets"
+    envmodules:
+        'popscle/0.1_20210927',
+    params:
+        workdir= f"{data_dir}/FREEMUXLET/{{libraryID}}",
+        nsamples=3,
+        min_umi=500,
+        min_reads=100
+    shell:
+        '''
+        cd {params.workdir}
+        popscle freemuxlet \
+            --plp allsites_pileup_qc_bam \
+            --min-umi {params.min_umi} \
+            --nsample {params.nsamples} \
+            --out qc_bam_demux
+        
+        zcat {output.clusters} | awk '$2 != "." && $4 >= {params.min_reads} && $5 == "SNG" {{f=$13"-qc_bam.singlets"; print $2 > f}}'
+        '''
+
+
+rule crosscheck_fingerprints:
+    '''
+    '''
+    envmodules:
+        'GATK/4.6.2.0',
+        'bcftools/1.23'
+    input:
+        S1 = data_dir + "/FREEMUXLET/{LIB1}/qc_bam_demux.clust1.vcf.gz",
+        S2 = data_dir + "/FREEMUXLET/{LIB2}/qc_bam_demux.clust1.vcf.gz"
+    output:
+        data_dir + "/FREEMUXLET/FINGERPRINTS/{LIB1}_{LIB2}.fingerprints.txt"
+    params:
+        HAPMAP = f"{data_dir}/hg38_chr.reorder.map",
+        PAR_SLURM_ID=os.environ['SLURM_JOB_ID'],
+    shell:
+        '''
+        if [ -z ${{SLURM_JOB_ID:-}} ]; then export SLURM_JOB_ID={params.PAR_SLURM_ID}; fi; export TMPDIR=/lscratch/$SLURM_JOB_ID
+        cd $TMPDIR
+
+        # freemuxlet outputs a malformed vcf where ref and alt alleles are identical. Correct this with bcftools:
+        bcftools view -v snps,indels {input.S1} > {wildcards.LIB1}.vcf
+        bcftools view -v snps,indels {input.S2} > {wildcards.LIB2}.vcf
+
+        # Rename library 1 vcf so sample names include library and cluster 0,1,2
+        echo "CLUST0 {wildcards.LIB1}.0" > rename1.txt
+        echo "CLUST1 {wildcards.LIB1}.1" >> rename1.txt
+        echo "CLUST2 {wildcards.LIB1}.2" >> rename1.txt
+        bcftools reheader -s rename1.txt -o {wildcards.LIB1}.renamed.vcf {wildcards.LIB1}.vcf
+
+        # Rename library 2 vcf so sample names include library and cluster 0,1,2
+        echo "CLUST0 {wildcards.LIB2}.0" > rename2.txt
+        echo "CLUST1 {wildcards.LIB2}.1" >> rename2.txt
+        echo "CLUST2 {wildcards.LIB2}.2" >> rename2.txt
+        bcftools reheader -s rename2.txt -o {wildcards.LIB2}.renamed.vcf {wildcards.LIB2}.vcf
+        
+        # Allow exit code of 1 to continue
+        set +e
+        
+        # Run fingerprint check
+        gatk CrosscheckFingerprints \
+            --INPUT {wildcards.LIB1}.renamed.vcf \
+            --SECOND_INPUT {wildcards.LIB2}.renamed.vcf \
+            --HAPLOTYPE_MAP {params.HAPMAP} \
+            --OUTPUT fingerprints.txt \
+            --CALCULATE_TUMOR_AWARE_RESULTS false \
+            --CROSSCHECK_BY SAMPLE \
+            --CROSSCHECK_MODE CHECK_ALL_OTHERS
+        
+        # Return -e to fail on exit code 1
+        set -e
+        
+        # Extract sample columns plus LOD score
+        awk '{{OFS="\t"}} NR>6 {{print $1,$2,$5}}' fingerprints.txt > final_fingerprints.txt
+        
+        # Move to permanent location
+        mv final_fingerprints.txt {output}
+    '''
+
+
+rule get_singlets_qc_bam:
+    '''
+    splits 10x cellranger bam into three groups of singlet droplets,
+    as defined by the output of freemuxlet
+    '''
+    input: 
+        demux=f"{data_dir}/FREEMUXLET/{{libraryID}}/qc_bam_demux.clust1.samples.gz",
+        cr_bam=f"{data_dir}/CELLRANGER/{{libraryID}}/qc_bam.bam"
+    output: f"{data_dir}/FREEMUXLET/{{libraryID}}/{{N}}-qc_singlets.bam",
+            f"{data_dir}/FREEMUXLET/{{libraryID}}/{{N}}-qc_bam.somalier"
+    params:
+        workdir= f"{data_dir}/FREEMUXLET/{{libraryID}}",
+        tenx_subset_binary=f"{data_dir}/subset-bam_linux",
+        somalier_binary=f"{data_dir}/somalier",
+        somalier_sites=f"{data_dir}/sites.hg38.rna.vcf.gz",
+        REF_FASTA='/fdb/cellranger/refdata-gex-GRCh38-2024-A/fasta/genome.fa'
+    envmodules: 'samtools/1.23'
+    shell:
+        '''
+        cd {params.workdir}
+        {params.tenx_subset_binary} \
+            --bam {input.cr_bam} \
+            --cores {resources.cpus_per_task} \
+            --cell-barcodes {wildcards.N}-qc_bam.singlets \
+            --out-bam {wildcards.N}-qc_singlets.bam
+        samtools index {wildcards.N}-qc_singlets.bam
+        export SOMALIER_SAMPLE_NAME="{wildcards.libraryID}.{wildcards.N}" && \
+        {params.somalier_binary} extract -d qc{wildcards.N}/ --sites {params.somalier_sites} -f {params.REF_FASTA} {wildcards.N}-qc_singlets.bam && \
+        mv qc{wildcards.N}/*.somalier {wildcards.N}-qc_bam.somalier && rmdir qc{wildcards.N}
+        '''
+
+
+rule somalier_relate_qc_bam:
+    '''
+    generates relatedness amongst all donor-split bam files
+    '''
+    input: expand(f"{data_dir}/FREEMUXLET/{{libraryID}}/{{N}}-qc_bam.somalier", libraryID=libraries, N=[0,1,2])
+    output: f"{data_dir}/FREEMUXLET/qc-somalier.pairs.tsv"
+    params:
+        workdir= f"{data_dir}/FREEMUXLET",
+        somalier_binary=f"{data_dir}/somalier"
+    shell:
+        '''
+        cd {params.workdir}
+        {params.somalier_binary} relate --output-prefix qc-somalier {input}
+        '''
+
+rule fingerprints_done:
+    input: get_overlapping_libraries(EXCLUDE_LIBS=bad_libraries)
+    output: f'{data_dir}/FREEMUXLET/fingerprints.done'
+    shell: 'touch {output}'
+
+checkpoint get_deconvolved_combos:
+    '''
+    Runs R script to deconvolve subpools into their constitutent donors and tissue regions
+    '''
+    input: 
+        f'{data_dir}/syn51753257/AMP-AD_DiverseCohorts_assay_multiome_metadata.csv',
+        f'{data_dir}/FREEMUXLET/fingerprints.done'
+    output: 
+        f'{data_dir}/FREEMUXLET/FINGERPRINTS/deconcolved.tsv'
+    envmodules: 'R/4.3'
+    shell: 'Rscript src/assign-donors.R'
+
+rule build_subset_hdf5:
+    '''
+    Given a SUBlibrary plus its individalID and region,
+    import cellbender h5, 
+        then subset to barcodes pertaining to that sublibrary,  DATA/FREEMUXLET/{libraryID}/{0,1,2}.singlets
+        then individualID and region metadata
+    output: DATA/DECONVOLVED/{sublibrary}.h5ad
+    '''
+    input: 
+            cbh5=f'{data_dir}/CELLBENDER/{libraryID}/output_filtered.h5',
+            barcodes=f'{data_dir}/FREEMUXLET/{libraryID}/{sublibrary}.singlets',
+    output: f'{data_dir}/DECONVOLVED/{libraryID}.{sublibrary}.h5ad'
+    conda: 'envs/sysbio_singlecell'
+    params:
+        genes_min = 250,
+        mito_max = 15,
+        ribo_max = 10,
+        doublet_max = 0.15
+    shell:
+        '''
+        python3 src/subset-deconvolved-sample.py {wildcards.libraryID} {wildcards.sublibrary} {input.barcodes}
+        '''
+
