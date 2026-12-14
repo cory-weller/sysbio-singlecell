@@ -39,6 +39,13 @@ localrules: get_synapse_metadata, relink_fastqs, download_synapse_data, rename_f
 
 print("TARGETS:", rules.all.input)
 
+# 1. download manifest of synapse objects
+use rule get_synapse_metadata from sc_workflows
+
+# 2. iterate over manifest and download files
+use rule download_synapse_data from sc_workflows
+
+# 3. create symlinked directory of FASTQs such that cellranger can accept as inputs
 rule relink_fastqs:
     '''
     Relinks fastqs into new directory structure for ease of library.csv definition
@@ -50,6 +57,7 @@ rule relink_fastqs:
         reads_organized=config.preprocess.reads_organized
     script: 'scripts/relink-fastqs.sh'
 
+# 4. create csv files that define each cellranger run
 rule build_library_csv:
     output: config.cellranger.dir + '/{library}/libraries.csv'
     shell:
@@ -59,7 +67,31 @@ rule build_library_csv:
         echo "$dir_name,sample,Gene Expression," >> {output}
         '''
 
+# 5. run cellranger
+use rule run_cellranger from sc_workflows
 
+# 6. run cellbender
+use rule cellbender_apptainer from sc_workflows
+
+# 7. get list of barcodes that pass QC filters
+use rule qc_barcodes from sc_workflows
+
+# 8. download the 10x subset binary, if not already present
+use rule download_10x_subset_binary from sc_workflows
+
+# 9. extract only the reads from cells that pass QC filters
+use rule extract_qc_barcodes from sc_workflows
+
+# 10. Create pileup in preparation for running cellsnplite
+use rule pileup_qc_bam from sc_workflows
+
+# 11. Download the cellsnplite variants file, if not already present
+use rule download_variants from sc_workflows
+
+# 12. Run cellsnplite
+use rule cellsnplite from sc_workflows
+
+# 13. Annotate each cell with its deconcolved donor ID
 rule build_subset_hdf5:
     '''
     Given a SUBlibrary plus its individalID and region,
@@ -79,6 +111,7 @@ rule build_subset_hdf5:
     conda: 'sc_workflows/envs/python-env.yaml'
     script: 'scripts/annotate-deconvolved-bcs.py'
 
+# 14. QC filtering
 rule prep_h5_merging:
     '''
     modify cell barcode to {library-barcode}
@@ -99,6 +132,7 @@ rule prep_h5_merging:
         doublet_max = config.qc.doublet_max
     script: 'scripts/prep-h5-for-merge.py'
 
+# 15. Import R data files and outputs their cell type annotations
 rule get_cell_annotations:
     '''
     Loads 'rda' objects in R and exports a single tsv for all celltype annotations
@@ -111,6 +145,7 @@ rule get_cell_annotations:
     threads: 1
     script: 'scripts/get-cell-annotations.R'
 
+# 16. Merges cell type annotations with each individual h5 object
 rule merge_cell_annotations:
     '''
     Loads 'rda' objects in R and exports a single tsv for all celltype annotations
@@ -125,6 +160,7 @@ rule merge_cell_annotations:
     threads: 1
     script: 'scripts/merge-cell-annotations.py'
 
+# 17. Combines all h5 objects into a single large object
 rule combine_anndata:
     '''
     Combines all anndata objects into one large object
@@ -148,16 +184,11 @@ module sc_workflows:
     snakefile: 'sc_workflows/Snakefile'
     config: config
 
-use rule get_synapse_metadata from sc_workflows
-use rule download_synapse_data from sc_workflows
-use rule run_cellranger from sc_workflows
-use rule cellbender_apptainer from sc_workflows
-use rule qc_barcodes from sc_workflows
-use rule download_10x_subset_binary from sc_workflows
-use rule extract_qc_barcodes from sc_workflows
-use rule pileup_qc_bam from sc_workflows
-use rule download_variants from sc_workflows
-use rule cellsnplite from sc_workflows
+
+
+
+
+
 # use rule vireo_single from sc_workflows
 # # for Vireo, job runtime and max memory had to be incremented for the final ~20 jobs. They initially
 # # completed fine with 6h and 900 GB memory, but a subset of jobs ultimately needed twice those values.
