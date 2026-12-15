@@ -15,7 +15,7 @@ libraries.remove('VR297')   # Not enough cells
 
 library_csv_files = expand(config.cellranger.dir +'/{library}/libraries.csv', library=libraries)
 cellranger_files = expand(config.cellranger.dir +'/{library}/possorted_genome_bam.bam', library=libraries)
-# cellbender_files = expand(config.cellbender.dir +'/{library}/output_filtered.h5', library=libraries)
+cellbender_files = expand(config.cellbender.dir +'/{library}/output_filtered.h5', library=libraries)
 # qc_bc_files = expand(config.cellbender.dir +'/{library}/qc-barcodes.txt', library=libraries)
 # qc_bam_files = expand(config.cellranger.dir +'_QC/{library}/possorted_genome_bam.bam', library=libraries)
 # pileup_files = expand(config.data_dir +'/FREEMUXLET/{library}/ALL_AF_qc_bam.vcf.gz', library=libraries)
@@ -31,7 +31,7 @@ merged_h5 = config.data_dir + '/merged.h5ad'
 
 relink_checkfile = config.preprocess.reads_organized + '/.relink.done'
 
-to_run = cellranger_files
+to_run = cellbender_files
 print("TARGETS:", to_run)
 rule all:
     input: to_run
