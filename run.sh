@@ -9,10 +9,16 @@
 module purge
 module load snakemake/9.23.1
 source myconda
+module load apptainer
+
+# Force execution from real path of current directory
+# which allows apptainer to correctly look up symlinked directories
+cd $(realpath .)
 
 snakemake ${@} \
     --verbose \
     --nolock \
     -p \
     --profile slurm_profile \
-    --configfile config.yaml
+    --configfile config.yaml \
+    --use-apptainer
