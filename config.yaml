@@ -3,6 +3,7 @@ apptainer:
     binds: '/data,/vf,/lscratch,/fdb'           # paths to be mounted (visible) within apptainer jobs
     cache: '/data/wellerca/.apptainer'                 # apptainer cache directory
     cellbender: 'oras://quay.io/wellerca/sysbio-apptainer/cellbender:v1.1'
+    python: 'oras://quay.io/wellerca/sysbio-apptainer/python:v1'
 
 data_dir: DATA
 sample_list: DATA/library-ids.txt
