@@ -30,7 +30,7 @@ group-components:
 #---------------------------------------------------------------------------------------------------
 
 default-resources:
-    slurm_partition: quick
+    slurm_partition: norm
     runtime: 1h
     tasks: 1
     cpus_per_task: 1
