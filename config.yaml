@@ -3,7 +3,9 @@ apptainer:
     binds: '/data,/vf,/lscratch,/fdb'           # paths to be mounted (visible) within apptainer jobs
     cache: '/data/wellerca/.apptainer'                 # apptainer cache directory
     cellbender: 'oras://quay.io/wellerca/sysbio-apptainer/cellbender:v1.1'
-    python: 'oras://quay.io/wellerca/sysbio-apptainer/python:v1'
+    python: 'oras://quay.io/wellerca/sysbio-apptainer/python:v1.2'
+    tenxsubset: 'oras://quay.io/wellerca/sysbio-apptainer/tenxsubset:v1'
+    r: 'oras://quay.io/wellerca/sysbio-apptainer/r:v1'
 
 data_dir: DATA
 sample_list: DATA/library-ids.txt
@@ -57,6 +59,7 @@ cellranger:
     dir: DATA/CELLRANGER
     scratch_gb: 500
     transcriptome: /fdb/cellranger/refdata-gex-GRCh38-2024-A
+    fasta: /fdb/cellranger/refdata-gex-GRCh38-2024-A/fasta/genome.fa
     gtf: /fdb/cellranger/refdata-gex-GRCh38-2024-A/genes/genes.gtf.gz
     create_bam: true                            # true or false - all lowercase required
     module: 'cellranger/10.1.0'
@@ -65,7 +68,6 @@ cellranger:
     runtime: 16h
 cellbender:
     dir: DATA/CELLBENDER
-    apptainer: /data/wellerca/cellbender.sif
     scratch_gb: 500
     cpus_per_task: 4
     mem_mb: 50000
@@ -74,6 +76,12 @@ qc_extract:
     cpus_per_task: 12
     mem_mb: 40000
     runtime: 12h
+    partition: norm
+pileup:
+    scratch_gb: 200
+    runtime: 8h
+    mem_mb: 20000
+    cpus_per_task: 10
     partition: norm
 cellsnp:
     scratch_gb: 100
